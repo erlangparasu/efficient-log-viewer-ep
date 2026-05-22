@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Large Log Viewer & Search</title>
+    <style>
+        :root {
+            --bg-color: #1e1e1e;
+            --text-color: #d4d4d4;
+            --toolbar-bg: #2d2d2d;
+            --border-color: #404040;
+            --accent-color: #007acc;
+            --btn-hover: #005f9e;
+            --btn-disabled: #4d4d4d;
+            --mark-bg: #745200;
+            --mark-color: #ffffff;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .toolbar-row {
+            background-color: var(--toolbar-bg);
+            padding: 0.75rem 1rem;
+            border-bottom: 1px solid var(--border-color);
+            display: flex;
+            gap: 1rem;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+
+        #file-input { display: none; }
+
+        .btn {
+            background-color: var(--accent-color);
+            color: white;
+            border: none;
+            padding: 0.4rem 0.8rem;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 0.9rem;
+            transition: background 0.2s;
+        }
+
+        .btn:hover:not(:disabled) { background-color: var(--btn-hover); }
+        .btn:disabled { background-color: var(--btn-disabled); cursor: not-allowed; color: #888; }
+
+        .btn-danger { background-color: #b33a3a; }
+        .btn-danger:hover:not(:disabled) { background-color: #8f2e2e; }
+
+        .nav-group {
+            display: flex;
+            gap: 0.5rem;
+            border-left: 1px solid var(--border-color);
+            padding-left: 1rem;
+        }
+
+        .search-group {
+            display: flex;
+            gap: 0.5rem;
+            margin-left: auto;
+            align-items: center;
+        }
+
+        input[type="text"] {
+            background-color: #3c3c3c;
+            color: white;
+            border: 1px solid var(--border-color);
+            padding: 0.4rem 0.8rem;
+            border-radius: 4px;
+            outline: none;
+        }
+
+        input[type="text"]:focus { border-color: var(--accent-color); }
+
+        #status { font-size: 0.9rem; color: #aaa; font-family: monospace; flex: 1; }
+
+        #viewer-container {
+            flex: 1;
+            overflow: auto;
+            padding: 1rem;
+            position: relative;
+        }
+
+        #log-output {
+            font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+            font-size: 14px;
+            line-height: 1.5;
+            white-space: pre-wrap;
+            word-break: break-all;
+        }
+
+        mark {
+            background-color: var(--mark-bg);
+            color: var(--mark-color);
+            border-radius: 2px;
+            padding: 0 2px;
+        }
+
+        ::-webkit-scrollbar { width: 12px; height: 12px; }
+        ::-webkit-scrollbar-track { background: var(--bg-color); }
+        ::-webkit-scrollbar-thumb { background: var(--border-color); border-radius: 6px; border: 3px solid var(--bg-color); }
+        ::-webkit-scrollbar-thumb:hover { background: #555; }
+    </style>
+</head>
+<body>
+
+    <div class="toolbar-row" id="toolbar">
+        <input type="file" id="file-input" accept=".txt,.log,*/*">
+        <button class="btn" id="open-btn" onclick="document.getElementById('file-input').click()">Open Log File</button>
+
+        <div class="nav-group">
+            <button class="btn nav-btn" id="btn-start" disabled>|&lt; Start</button>
+            <button class="btn nav-btn" id="btn-prev" disabled>&lt; Prev</button>
+            <button class="btn nav-btn" id="btn-next" disabled>Next &gt;</button>
+            <button class="btn nav-btn" id="btn-end" disabled>End &gt;|</button>
+        </div>
+
+        <div class="search-group">
+            <input type="text" id="search-input" placeholder="Search substring..." disabled>
+            <button class="btn" id="btn-search" disabled>Search</button>
+            <button class="btn" id="btn-search-next" disabled>Next Match</button>
+            <button class="btn btn-danger" id="btn-search-cancel" style="display: none;">Cancel Search</button>
+        </div>
+    </div>
+    <div class="toolbar-row" style="padding-top: 0; border-bottom: 1px solid #111;">
+        <div id="status">No file loaded.</div>
+    </div>
+
+    <div id="viewer-container">
+        <pre id="log-output"></pre>
+    </div>
+
+    <script>
+        // vscode global is injected by the extension
+        const vscode = typeof acquireVsCodeApi !== 'undefined' ? acquireVsCodeApi() : null;
+
+        class BigLogPaginator {
+            constructor(file, viewChunkSize = 1024 * 1024) {
+                this.file = file; // In VS Code, this is { name, size, path }
+                this.viewChunkSize = viewChunkSize;
+                this.searchChunkSize = 1024 * 1024 * 5; 
+                this.offset = 0;
+                this.lastSearchOffset = 0;
+                this.isSearching = false;
+                this.pendingReads = new Map();
+                this.readCounter = 0;
+
+                if (vscode) {
+                    window.addEventListener('message', event => {
+                        const message = event.data;
+                        if (message.command === 'chunk') {
+                            const resolve = this.pendingReads.get(message.requestId);
+                            if (resolve) {
+                                this.pendingReads.delete(message.requestId);
+                                resolve(message);
+                            }
+                        } else if (message.command === 'error') {
+                            console.error('Extension error:', message.message);
+                        }
+                    });
+                }
+            }
+
+            async _readFromExtension(offset, length) {
+                const requestId = this.readCounter++;
+                return new Promise((resolve) => {
+                    this.pendingReads.set(requestId, resolve);
+                    vscode.postMessage({
+                        command: 'read',
+                        offset,
+                        length,
+                        requestId
+                    });
+                });
+            }
+
+            async readStart() { return this._setOffsetAndRead(0); }
+            async readEnd() { return this._setOffsetAndRead(Math.max(0, this.file.size - this.viewChunkSize)); }
+
+            async readNext() {
+                if (this.offset + this.viewChunkSize < this.file.size) {
+                    return this._setOffsetAndRead(this.offset + this.viewChunkSize);
+                }
+                return this._readCurrentChunk();
+            }
+
+            async readPrev() {
+                return this._setOffsetAndRead(Math.max(0, this.offset - this.viewChunkSize));
+            }
+
+            async _setOffsetAndRead(newOffset) {
+                this.offset = newOffset;
+                return this._readCurrentChunk();
+            }
+
+            async _readCurrentChunk() {
+                const end = Math.min(this.offset + this.viewChunkSize, this.file.size);
+                const length = Math.max(0, end - this.offset);
+                
+                let text;
+                if (vscode && this.file.path) {
+                    const res = await this._readFromExtension(this.offset, length);
+                    text = res.text;
+                } else {
+                    const blob = this.file.slice(this.offset, end);
+                    text = await blob.text();
+                }
+                
+                return { text, offset: this.offset, end, total: this.file.size };
+            }
+
+            cancelSearch() {
+                this.isSearching = false;
+            }
+
+            async search(query, continueSearch = false, onProgress) {
+                if (!query) return null;
+
+                this.isSearching = true;
+                const overlap = Math.max(0, query.length - 1);
+                let currentOffset = continueSearch ? this.lastSearchOffset + 1 : 0;
+
+                while (currentOffset < this.file.size && this.isSearching) {
+                    const end = Math.min(currentOffset + this.searchChunkSize + overlap, this.file.size);
+                    const length = end - currentOffset;
+
+                    let text;
+                    if (vscode && this.file.path) {
+                        const res = await this._readFromExtension(currentOffset, length);
+                        text = res.text;
+                    } else {
+                        const blob = this.file.slice(currentOffset, end);
+                        text = await blob.text();
+                    }
+
+                    const matchIndex = text.indexOf(query);
+
+                    if (matchIndex !== -1) {
+                        this.isSearching = false;
+                        const absoluteMatchOffset = currentOffset + matchIndex;
+                        this.lastSearchOffset = absoluteMatchOffset;
+                        this.offset = Math.max(0, absoluteMatchOffset - 1000);
+                        return await this._readCurrentChunk();
+                    }
+
+                    currentOffset += this.searchChunkSize;
+                    if (onProgress) onProgress(currentOffset, this.file.size);
+                    
+                    await new Promise(r => setTimeout(r, 0));
+                }
+
+                this.isSearching = false;
+                return { matchFound: false, offset: this.offset };
+            }
+        }
+
+        const App = {
+            paginator: null,
+            currentQuery: "",
+            elements: {
+                fileInput: document.getElementById('file-input'),
+                openBtn: document.getElementById('open-btn'),
+                output: document.getElementById('log-output'),
+                status: document.getElementById('status'),
+                container: document.getElementById('viewer-container'),
+                searchInput: document.getElementById('search-input'),
+                btnSearch: document.getElementById('btn-search'),
+                btnSearchNext: document.getElementById('btn-search-next'),
+                btnSearchCancel: document.getElementById('btn-search-cancel'),
+                navBtns: document.querySelectorAll('.nav-btn'),
+                btnStart: document.getElementById('btn-start'),
+                btnPrev: document.getElementById('btn-prev'),
+                btnNext: document.getElementById('btn-next'),
+                btnEnd: document.getElementById('btn-end')
+            },
+
+            init() {
+                this.elements.fileInput.addEventListener('change', (e) => this.handleFileSelect(e));
+                this.elements.btnStart.addEventListener('click', () => this.updateView(this.paginator.readStart()));
+                this.elements.btnPrev.addEventListener('click', () => this.updateView(this.paginator.readPrev()));
+                this.elements.btnNext.addEventListener('click', () => this.updateView(this.paginator.readNext()));
+                this.elements.btnEnd.addEventListener('click', () => this.updateView(this.paginator.readEnd()));
+
+                this.elements.btnSearch.addEventListener('click', () => this.handleSearch(false));
+                this.elements.btnSearchNext.addEventListener('click', () => this.handleSearch(true));
+                this.elements.btnSearchCancel.addEventListener('click', () => {
+                    if (this.paginator) this.paginator.cancelSearch();
+                });
+
+                this.elements.searchInput.addEventListener('keypress', (e) => {
+                    if (e.key === 'Enter') this.handleSearch(false);
+                });
+
+                if (vscode) {
+                    this.elements.openBtn.style.display = 'none';
+                    if (window.initialFileInfo) {
+                        this.loadFileInfo(window.initialFileInfo);
+                    }
+                }
+            },
+
+            handleFileSelect(event) {
+                const file = event.target.files[0];
+                if (!file) return;
+                this.loadFileInfo(file);
+            },
+
+            loadFileInfo(file) {
+                this.paginator = new BigLogPaginator(file, 1024 * 1024);
+                this.elements.navBtns.forEach(btn => btn.disabled = false);
+                this.elements.searchInput.disabled = false;
+                this.elements.btnSearch.disabled = false;
+                this.updateView(this.paginator.readStart());
+            },
+
+            async handleSearch(continueSearch) {
+                const query = this.elements.searchInput.value;
+                if (!query) return;
+
+                this.currentQuery = query;
+                this.toggleSearchUI(true);
+
+                try {
+                    const result = await this.paginator.search(
+                        query,
+                        continueSearch,
+                        (current, total) => this.updateSearchProgress(current, total)
+                    );
+
+                    if (!this.paginator.isSearching && !result) return; 
+
+                    if (result && result.text && result.text.includes(query)) {
+                        this.renderTextWithHighlight(result.text, query);
+                        this.updateStatus(result);
+                        this.updateButtonStates(result);
+
+                        setTimeout(() => {
+                            const mark = this.elements.output.querySelector('mark');
+                            if (mark) mark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }, 50);
+
+                        this.elements.btnSearchNext.disabled = false;
+                    } else {
+                        const cancelMsg = "Not found or search cancelled.";
+                        this.elements.status.textContent = `"${query}" ${cancelMsg}`;
+                        if (this.paginator) {
+                            this.updateView(this.paginator._readCurrentChunk()); 
+                        }
+                    }
+                } catch (error) {
+                    this.elements.status.textContent = `Search error: ${error.message}`;
+                } finally {
+                    this.toggleSearchUI(false);
+                }
+            },
+
+            async updateView(readPromise) {
+                try {
+                    this.elements.output.textContent = "Reading chunk...";
+                    const result = await readPromise;
+                    this.renderTextWithHighlight(result.text, this.currentQuery);
+                    this.elements.container.scrollTop = 0;
+                    this.updateStatus(result);
+                    this.updateButtonStates(result);
+                } catch (error) {
+                    this.elements.output.textContent = `Error reading: ${error.message}`;
+                }
+            },
+
+            renderTextWithHighlight(text, query) {
+                this.elements.output.innerHTML = '';
+                if (!query || !text.includes(query)) {
+                    this.elements.output.appendChild(document.createTextNode(text));
+                    return;
+                }
+                const parts = text.split(query);
+                parts.forEach((part, index) => {
+                    this.elements.output.appendChild(document.createTextNode(part));
+                    if (index < parts.length - 1) {
+                        const mark = document.createElement('mark');
+                        mark.textContent = query;
+                        this.elements.output.appendChild(mark);
+                    }
+                });
+            },
+
+            toggleSearchUI(isSearching) {
+                this.elements.btnSearch.style.display = isSearching ? 'none' : 'inline-block';
+                this.elements.btnSearchNext.style.display = isSearching ? 'none' : 'inline-block';
+                this.elements.btnSearchCancel.style.display = isSearching ? 'inline-block' : 'none';
+                this.elements.searchInput.disabled = isSearching;
+                this.elements.navBtns.forEach(btn => btn.disabled = isSearching);
+            },
+
+            updateSearchProgress(current, total) {
+                const percent = ((current / total) * 100).toFixed(1);
+                this.elements.status.textContent = `Searching... ${percent}%`;
+            },
+
+            updateStatus({ offset, end, total }) {
+                if(offset === undefined) return;
+                const mbEnd = (end / (1024 * 1024)).toFixed(2);
+                const mbTotal = (total / (1024 * 1024)).toFixed(2);
+                this.elements.status.textContent = `File: ${this.paginator.file.name} | View: ${mbEnd}MB / ${mbTotal}MB`;
+            },
+
+            updateButtonStates({ offset, end, total }) {
+                if(offset === undefined) return;
+                this.elements.btnStart.disabled = offset <= 0;
+                this.elements.btnPrev.disabled = offset <= 0;
+                this.elements.btnNext.disabled = end >= total;
+                this.elements.btnEnd.disabled = end >= total;
+            }
+        };
+
+        document.addEventListener('DOMContentLoaded', () => App.init());
+    </script>
+</body>
+</html>
