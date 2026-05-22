@@ -1,0 +1,18 @@
+# Dependency directories
+node_modules/
+
+# TypeScript output
+out/
+
+# Log files
+*.log
+
+# Editor/OS specific
+.DS_Store
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# Build artifacts
+dist/
+package-lock.json
