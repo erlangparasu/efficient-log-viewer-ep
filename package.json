@@ -2,9 +2,21 @@
   "name": "efficient-log-viewer",
   "displayName": "Efficient Log Viewer",
   "description": "View and search large log files efficiently",
-  "version": "0.0.1",
+  "version": "1.0.1",
+  "publisher": "erlangparasu",
   "author": "Erlang Parasu",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/erlangparasu/efficient-log-viewer-ep"
+  },
+  "keywords": [
+    "log",
+    "viewer",
+    "large files",
+    "search",
+    "efficient"
+  ],
   "engines": {
     "vscode": "^1.80.0"
   },
