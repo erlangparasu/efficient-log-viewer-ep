@@ -2,7 +2,11 @@
 
 A high-performance Visual Studio Code extension designed for viewing and searching massive log files without compromising editor responsiveness.
 
-![Screenshot](assets/Screenshot%202026-05-22%20at%2013.33.13.png)
+![Main View](assets/Screenshot%202026-05-22%20at%2013.33.13.png)
+*Efficiently browse through large files using chunk-based loading.*
+
+![Search View](assets/Screenshot%202026-05-22%20at%2013.34.04.png)
+*Fast incremental search with highlighting and navigation.*
 
 ## Features
 
